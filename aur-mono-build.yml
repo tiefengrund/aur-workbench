@@ -1,0 +1,118 @@
+name: Smart AUR package build
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "**/PKGBUILD"
+      - "**/.SRCINFO"
+  pull_request:
+    paths:
+      - "**/PKGBUILD"
+      - "**/.SRCINFO"
+  workflow_dispatch:
+    inputs:
+      all:
+        description: "Build all packages (ignore diff)"
+        required: false
+        default: "false"
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # wir brauchen git diff
+
+      - name: Find changed packages
+        id: set-matrix
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ github.event.inputs.all }}" == "true" ]]; then
+            echo "⏩ Building all packages (force mode)"
+            mapfile -t pkgs < <(find . -type f -name PKGBUILD -printf '%h\n' | sed 's|^\./||' | sort -u)
+          else
+            echo "🔍 Detecting changed PKGBUILDs or .SRCINFO files..."
+            mapfile -t changed < <(git diff --name-only origin/${{ github.base_ref || 'main' }} HEAD | grep -E '(^|/)(PKGBUILD|\.SRCINFO)$' || true)
+            pkgs=()
+            for f in "${changed[@]}"; do
+              dir=$(dirname "$f")
+              [[ -d "$dir" ]] && pkgs+=("$dir")
+            done
+          fi
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "matrix=[]" >> "$GITHUB_OUTPUT"
+            echo "✅ No packages changed."
+            exit 0
+          fi
+          json=$(printf '%s\n' "${pkgs[@]}" | sort -u | jq -R . | jq -s .)
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: ${{ needs.discover.outputs.matrix != '[]' }}
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJson(needs.discover.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare pacman
+        run: |
+          pacman -Syy --noconfirm archlinux-keyring
+          pacman -Syu --noconfirm
+
+      - name: Cache pacman packages
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ runner.os }}-${{ hashFiles('**/PKGBUILD') }}
+          restore-keys: pacman-${{ runner.os }}-
+
+      - name: Install toolchain
+        run: |
+          pacman -S --noconfirm --needed \
+            sudo git base-devel namcap jq cmake ninja extra-cmake-modules
+
+      - name: Add builder user
+        run: |
+          useradd -m -G wheel builder
+          echo '%wheel ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/01-wheel-nopasswd
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Build ${{ matrix.pkg }}
+        env:
+          MAKEFLAGS: "-j$(nproc)"
+        run: |
+          sudo -u builder bash -lc '
+            cd "$GITHUB_WORKSPACE/${{ matrix.pkg }}"
+            makepkg -s --noconfirm --needed
+          '
+
+      - name: Namcap results
+        if: always()
+        run: |
+          cd "${{ matrix.pkg }}"
+          echo "### 🧩 Namcap results for ${{ matrix.pkg }}" >> $GITHUB_STEP_SUMMARY
+          {
+            echo '#### PKGBUILD'
+            namcap PKGBUILD || true
+            echo '#### Package'
+            namcap ./*.pkg.tar.zst || true
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.pkg }}-pkg
+          path: |
+            ${{ matrix.pkg }}/*.pkg.tar.zst
+            ${{ matrix.pkg }}/*.log
+            ${{ matrix.pkg }}/.SRCINFO
